@@ -1,0 +1,7 @@
+{
+  "algorithm": "sha256",
+  "files": {
+    "tests/test_slice01_seat_hold.py": "84dcdc266e17bcb6d8624786d6123584f80ab698064a660958c628b44186422b",
+    "tests/test_smoke.py": "09b57af9eb9c82a19795528b996df79f0a63afe8ae1c75b0ac38fc9b853aa6ad"
+  }
+}
