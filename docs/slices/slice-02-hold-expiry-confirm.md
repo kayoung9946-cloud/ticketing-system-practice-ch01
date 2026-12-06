@@ -56,3 +56,18 @@
 - RED: 구현 없이 실행하면 실패 이유가 '미구현'(예: `create_app()`이 `clock` 인자를 모름 → `TypeError`, confirm/release 404/405)이어야 한다. 슬라이스 1 테스트는 RED 단계에서도 통과 상태여야 한다.
 - GREEN: server가 `backend/`만 바꿔 전부 통과, `python3 scripts/verify_tests.py check` OK.
 - review 지적 사항 해결 후 통합.
+
+## 결과 (2026-12-07 완료)
+커밋 단위로 진행했다.
+
+| 단계 | 커밋 | 내용 |
+|---|---|---|
+| 설계 | `aad7800` | 이 문서(API 계약) |
+| RED | `734ca79` | test `tests/test_slice02_hold_expiry_confirm.py` 54개. 실패 이유 `TypeError: create_app() got an unexpected keyword argument 'clock'` / confirm·release 404 → 미구현 확인. 슬라이스 1은 21 passed 유지. `verify_tests.py record`로 해시 기록 |
+| GREEN | `8c34671` | server `backend/app/main.py`: `create_app(clock=None, hold_ttl_seconds=300)`, 만료 시각은 좌석 객체 밖 별도 dict, 락 안에서 지연 만료(`clock() >= t0 + ttl`), confirm/release는 미만료 선점자만 200 |
+| 리뷰·최종 검증 | (이 커밋) | 아래 |
+
+- review(dev-review): 지적 없음(must-fix·nit 0). 만료 판정이 상태 변경과 같은 락 안인지, 경계 `>=`, 좌석 객체 모양, 무인자 `create_app()` 호환, 테스트의 동시성·경계 검증력을 확인함. 리뷰로 바뀐 파일 없음.
+- lead 최종 검증: `.venv/bin/python -m pytest -q tests` → 75 passed (슬라이스 1 21 + 슬라이스 2 54), `python3 scripts/verify_tests.py check` → OK (보호 파일 3개 일치).
+- 알려진 경고: starlette TestClient의 httpx 관련 폐기 경고 1건(기능 무관).
+- 다음 슬라이스 후보: PostgreSQL 저장소 전환(행 잠금/조건부 UPDATE로 원자성), Redis 기반 선점 TTL, 결제 연동.
