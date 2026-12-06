@@ -10,6 +10,15 @@ class HoldRequest(BaseModel):
     user_id: StrictStr = Field(min_length=1)
 
 
+class PaymentRequest(BaseModel):
+    user_id: StrictStr = Field(min_length=1)
+    card_token: StrictStr = Field(min_length=1)
+
+
+SEAT_PRICE = 50000
+DECLINED_TOKEN = "tok_declined"
+
+
 class SeatStore:
     """시드된 메모리 저장소. 선점의 확인 후 변경은 하나의 락 안에서 수행한다."""
 
@@ -24,7 +33,11 @@ class SeatStore:
         # 공연별 FIFO 대기열. 앞의 admit_limit명이 ADMITTED(None이면 전원).
         self._queues: dict[int, list[str]] = {}
         # user_id -> confirm 성공 순서의 예약 목록
+        # 항목: {"concert_id", "seat_id"} + 결제 예약이면 내부 키 "_rid"
         self._reservations: dict[str, list[dict]] = {}
+        # reservation_id -> 예약 객체(결제로 만든 예약만)
+        self._by_id: dict[str, dict] = {}
+        self._next_rid = 1
         self._clock = clock
         self._ttl = hold_ttl_seconds
         # (concert_id, seat_id) -> 만료 시각. 좌석 객체에는 필드를 추가하지 않는다.
@@ -120,7 +133,10 @@ class SeatStore:
 
     def reservations(self, user_id: str) -> list[dict]:
         with self._lock:
-            return [dict(r) for r in self._reservations.get(user_id, [])]
+            return [
+                {"concert_id": r["concert_id"], "seat_id": r["seat_id"]}
+                for r in self._reservations.get(user_id, [])
+            ]
 
     def hold(self, concert_id: int, seat_id: str, user_id: str) -> dict:
         with self._lock:
@@ -160,6 +176,64 @@ class SeatStore:
     def release(self, concert_id: int, seat_id: str, user_id: str) -> dict:
         return self._finish(concert_id, seat_id, user_id, "AVAILABLE")
 
+    def pay(self, concert_id: int, seat_id: str, user_id: str, card_token: str) -> dict:
+        with self._lock:
+            seat = self._find(concert_id, seat_id)
+            if seat["status"] != "HELD" or seat["held_by"] != user_id:
+                raise HTTPException(409, "seat not held by user")
+            seat["status"] = "AVAILABLE" if card_token == DECLINED_TOKEN else "RESERVED"
+            seat["held_by"] = None
+            self._expires_at.pop((concert_id, seat_id), None)
+            if card_token == DECLINED_TOKEN:
+                raise HTTPException(402, "payment declined")
+            rid = f"res-{self._next_rid}"
+            self._next_rid += 1
+            reservation = {
+                "reservation_id": rid,
+                "concert_id": concert_id,
+                "seat_id": seat_id,
+                "user_id": user_id,
+                "status": "CONFIRMED",
+                "amount": SEAT_PRICE,
+                "payment_status": "PAID",
+            }
+            self._by_id[rid] = reservation
+            self._reservations.setdefault(user_id, []).append(
+                {"concert_id": concert_id, "seat_id": seat_id, "_rid": rid}
+            )
+            queue = self._queues.get(concert_id, [])
+            if user_id in queue:
+                queue.remove(user_id)
+            return dict(reservation)
+
+    def get_reservation(self, reservation_id: str) -> dict:
+        with self._lock:
+            r = self._by_id.get(reservation_id)
+            if r is None:
+                raise HTTPException(404, "reservation not found")
+            return dict(r)
+
+    def cancel(self, reservation_id: str, user_id: str) -> dict:
+        with self._lock:
+            r = self._by_id.get(reservation_id)
+            if r is None:
+                raise HTTPException(404, "reservation not found")
+            if r["user_id"] != user_id:
+                raise HTTPException(403, "not reservation owner")
+            if r["status"] == "CANCELLED":
+                raise HTTPException(409, "reservation already cancelled")
+            r["status"] = "CANCELLED"
+            r["payment_status"] = "REFUNDED"
+            seat = self._concerts[r["concert_id"]][r["seat_id"]]
+            seat["status"] = "AVAILABLE"
+            seat["held_by"] = None
+            self._expires_at.pop((r["concert_id"], r["seat_id"]), None)
+            items = self._reservations.get(user_id, [])
+            self._reservations[user_id] = [
+                i for i in items if i.get("_rid") != reservation_id
+            ]
+            return dict(r)
+
 
 def create_app(
     clock: Callable[[], float] | None = None,
@@ -187,6 +261,18 @@ def create_app(
     @app.post("/concerts/{concert_id}/seats/{seat_id}/release")
     def release_seat(concert_id: int, seat_id: str, body: HoldRequest):
         return store.release(concert_id, seat_id, body.user_id)
+
+    @app.post("/concerts/{concert_id}/seats/{seat_id}/payments", status_code=201)
+    def pay_seat(concert_id: int, seat_id: str, body: PaymentRequest):
+        return store.pay(concert_id, seat_id, body.user_id, body.card_token)
+
+    @app.get("/reservations/{reservation_id}")
+    def get_reservation(reservation_id: str):
+        return store.get_reservation(reservation_id)
+
+    @app.post("/reservations/{reservation_id}/cancel")
+    def cancel_reservation(reservation_id: str, body: HoldRequest):
+        return store.cancel(reservation_id, body.user_id)
 
     @app.post("/concerts/{concert_id}/queue")
     def join_queue(concert_id: int, body: HoldRequest):
