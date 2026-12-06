@@ -91,6 +91,31 @@
 - GREEN: server가 `backend/`만 바꿔 전부 통과, `python3 scripts/verify_tests.py check` OK.
 - review 지적 사항 해결 후 결과를 이 문서에 기록하고 통합.
 
+## 계약 보충 (RED 단계에서 확정한 해석)
+test가 문서에 명시되지 않은 부분을 아래처럼 해석했고 lead가 계약과 일치한다고 승인했다. 테스트가 이를 단언한다.
+1. 거절 토큰이라도 좌석이 AVAILABLE·만료·다른 사용자 선점이면 409(결제 시도 안 함)이고, 다른 사용자의 선점은 해제되지 않는다.
+2. 결제 거절 후 같은 사용자가 다시 결제하면 409(선점이 이미 해제됨).
+3. 취소 후 같은 좌석을 다시 결제하면 새 `reservation_id`가 생긴다. 옛 ID를 다시 취소하면 409이고 새 예약·좌석 상태에는 영향이 없다.
+4. 대기열에 없는(이미 나간) 선점자도 결제할 수 있고, 이때 승격은 없다.
+5. 취소 후 원래 예약자가 게이트가 켜진 상태에서 다시 선점하려면 대기열에서 ADMITTED여야 한다(아니면 403).
+6. 결제로 만든 예약과 confirm 예약은 `GET /users/{user_id}/reservations` 한 목록에서 완료 순서대로 섞인다.
+7. 취소는 시계와 무관하다(TTL이 지난 뒤에도 200).
+
+## 결과 (2026-12-07 완료)
+
+| 단계 | 커밋 | 내용 |
+|---|---|---|
+| 설계 | `a1278b0` | 이 문서(API 계약) |
+| RED | `59b5019` | test `tests/test_slice04_payment_cancel_refund.py` 107개. 105개가 payments·reservations 엔드포인트 404(`Not Found`)로 실패 → 미구현 확인. 통과 2개는 의도된 가드(`test_confirm_still_works_without_payment`, `test_confirm_creates_no_reservation_id_object`). 슬라이스 1–3은 152 passed 유지. 해시 기록 |
+| GREEN | `a25c0bb` | server `backend/app/main.py`: `PaymentRequest`, 가격 50000·거절 토큰 상수, `pay`(검사 404→409→402, 거절 시 선점 해제, 승인 시 예약 생성·목록 추가·대기열 퇴장), `get_reservation`, `cancel`(404→403→409, 좌석 복귀·목록 제거). 예약 ID별 저장소 `_by_id`, 목록 항목의 내부 키 `_rid`는 응답에서 제외. 전부 기존 store 락 하나 |
+| 리뷰·최종 검증 | (이 커밋) | 아래 |
+
+- review(dev-review): 지적 없음(must-fix·nit 0). 결제·취소의 검사와 변경이 같은 락 안인지, 결제 404→409→402·취소 404→403→409 순서, 실패 경로의 상태 보존, 예약 목록 응답에서 `_rid` 제외, 기존 confirm·`create_app` 인자 호환, 동시성 테스트가 barrier로 실제 경합을 만드는지 확인함. 리뷰로 바뀐 파일 없음.
+- lead 최종 검증: `.venv/bin/python -m pytest -q tests` → 259 passed (슬라이스 1–3 152 + 슬라이스 4 107), `python3 scripts/verify_tests.py check` → OK (보호 파일 5개 일치).
+- 알려진 한계(이번 범위에서 수용): 결제가 앱 안의 가짜 결제라 락 안에서 즉시 끝난다. 실제 PG를 붙이면 외부 호출을 락 밖으로 빼고 결제 대기 상태(`PENDING`)·멱등 키·타임아웃 처리가 필요하다. confirm으로 만든 예약은 ID가 없어 취소할 수 없다. 부분 환불·취소 수수료는 없다.
+- 알려진 경고: starlette TestClient의 httpx 관련 폐기 경고 1건(기능 무관).
+- 다음 슬라이스 후보: 실제 결제 연동 대비(결제 대기 상태·멱등 키), PostgreSQL 저장소 전환, Redis 기반 대기열·선점 TTL, 입장 후 시간 제한.
+
 ## 커밋 단위 (필수, 4개)
 1. 설계: 이 문서 — `docs: add slice 4 payment, confirmation and cancel/refund API contract`
 2. RED: 테스트 파일 + `scripts/test-hashes.json` — `test: ... (RED)`
