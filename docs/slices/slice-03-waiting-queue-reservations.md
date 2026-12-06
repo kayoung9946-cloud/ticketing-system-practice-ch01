@@ -68,3 +68,25 @@
 - RED: 구현 없이 실행하면 실패 이유가 '미구현'(`TypeError: ... 'admit_limit'`, 대기열·예약 엔드포인트 404/405)이어야 하고, 슬라이스 1·2(75개)는 통과 상태여야 한다.
 - GREEN: server가 `backend/`만 바꿔 전부 통과, `python3 scripts/verify_tests.py check` OK.
 - review 지적 사항 해결 후 결과를 이 문서에 기록하고 통합.
+
+## 계약 보충 (RED 단계에서 확정한 해석)
+test가 문서에 명시되지 않은 부분을 아래처럼 해석했고 lead가 계약과 일치한다고 승인했다. 테스트가 이를 단언한다.
+1. 대기열에서 나간 사용자가 다시 참가하면 맨 뒤(FIFO)로 간다.
+2. 게이트가 켜져 있을 때 confirm으로 자동 퇴장한 사용자의 hold는 403이며, 재참가해 ADMITTED가 되면 다시 가능하다.
+3. ADMITTED 사용자의 DELETE와 confirm이 동시에 와도 승격은 한 번만 일어난다(confirm이 먼저 퇴장시키면 DELETE는 404).
+4. 이미 대기열에 없는 사용자의 confirm은 게이트 미적용이라 200일 수 있고, 이때 추가 승격은 없다.
+
+## 결과 (2026-12-07 완료)
+
+| 단계 | 커밋 | 내용 |
+|---|---|---|
+| 설계 | `4143349` | 이 문서(API 계약) |
+| RED | `126df87` | test `tests/test_slice03_waiting_queue_reservations.py` 77개. 76개가 `TypeError: create_app() got an unexpected keyword argument 'admit_limit'` / 엔드포인트 404로 실패 → 미구현 확인. 통과 1개는 의도된 하위 호환 가드(`test_gate_off_default_create_app_hold_works_without_queue`). 슬라이스 1·2는 75 passed 유지. 해시 기록 |
+| GREEN | `c0b2746` | server `backend/app/main.py`: 공연별 FIFO 리스트에서 앞 `admit_limit`명을 ADMITTED로 계산(승격이 암묵적이라 이중 승격 불가), hold 게이트 404→403→409, confirm 시 예약 기록 + 대기열 퇴장, 전부 기존 store 락 하나 |
+| 리뷰·최종 검증 | (이 커밋) | 아래 |
+
+- review(dev-review): 지적 없음(must-fix·nit 0). 순번·승격이 FIFO 순서에서 유도되는지, 입장 검사·대기열 변경·좌석 변경이 같은 락인지, 게이트 검사 순서, 게이트 꺼짐·무인자 `create_app()` 호환, 테스트의 동시성 검증력을 확인함. 리뷰로 바뀐 파일 없음.
+- lead 최종 검증: `.venv/bin/python -m pytest -q tests` → 152 passed (슬라이스 1·2 75 + 슬라이스 3 77), `python3 scripts/verify_tests.py check` → OK (보호 파일 4개 일치).
+- 알려진 한계(이번 범위에서 수용): 순번 계산·퇴장이 리스트 선형 탐색(O(n))이라 대기열이 매우 길면 느려진다. 저장소를 Redis(정렬 집합 등)로 옮기는 슬라이스에서 다룬다. 입장 후 시간 제한도 범위 밖.
+- 알려진 경고: starlette TestClient의 httpx 관련 폐기 경고 1건(기능 무관).
+- 다음 슬라이스 후보: 결제 대기·확정(결제 실패 시 선점 해제), PostgreSQL 저장소 전환, Redis 기반 대기열·선점 TTL, 입장 후 시간 제한.
