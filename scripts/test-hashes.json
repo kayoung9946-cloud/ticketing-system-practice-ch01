@@ -4,6 +4,7 @@
     "tests/test_slice01_seat_hold.py": "84dcdc266e17bcb6d8624786d6123584f80ab698064a660958c628b44186422b",
     "tests/test_slice02_hold_expiry_confirm.py": "be0d694f5b8eecc40a771b42e6d5817990a644430d44c5da4dc3bfff98005973",
     "tests/test_slice03_waiting_queue_reservations.py": "f98bfd7c036403c2bf0e0e66295b72f76f15fd6d1f75b508987470754aeca52f",
+    "tests/test_slice04_payment_cancel_refund.py": "065ed9248483d897768bdb04b16050683be5e5345a189fa26dd5284678d53dee",
     "tests/test_smoke.py": "09b57af9eb9c82a19795528b996df79f0a63afe8ae1c75b0ac38fc9b853aa6ad"
   }
 }
