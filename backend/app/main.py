@@ -13,6 +13,22 @@ class HoldRequest(BaseModel):
 class PaymentRequest(BaseModel):
     user_id: StrictStr = Field(min_length=1)
     card_token: StrictStr = Field(min_length=1)
+    coupon_code: StrictStr | None = Field(default=None, min_length=1)
+    expected_amount: StrictInt | None = Field(default=None, ge=0)
+
+
+class QuoteRequest(BaseModel):
+    user_id: StrictStr = Field(min_length=1)
+    coupon_code: StrictStr | None = Field(default=None, min_length=1)
+
+
+# code -> (type, value, min_amount, grade, usage_limit)
+SEED_COUPONS = {
+    "WELCOME10": ("PERCENT", 10, 0, None, None),
+    "FLAT20000": ("FIXED", 20000, 100000, None, None),
+    "VIP30": ("PERCENT", 30, 0, "VIP", None),
+    "LIMITED3": ("FIXED", 5000, 0, None, 3),
+}
 
 
 class PriceRequest(BaseModel):
@@ -80,6 +96,8 @@ class SeatStore:
         self._grade: dict[tuple[int, str], str] = {}
         # user_id -> 결제 승인 순서의 주문 기록(오래된 것 먼저)
         self._orders: dict[str, list[dict]] = {}
+        # reservation_id -> 결제 내역(결제 시점 값, 불변)
+        self._payments: dict[str, dict] = {}
         for cid, (starts_at, grades, seats) in SEED_CONCERTS.items():
             self._starts_at[cid] = starts_at
             self._prices[cid] = dict(grades)
@@ -211,32 +229,110 @@ class SeatStore:
     def release(self, concert_id: int, seat_id: str, user_id: str) -> dict:
         return self._finish(concert_id, seat_id, user_id, "AVAILABLE")
 
-    def pay(self, concert_id: int, seat_id: str, user_id: str, card_token: str) -> dict:
+    def _coupon_object(self, code: str) -> dict:
+        ctype, value, min_amount, grade, limit = SEED_COUPONS[code]
+        return {
+            "code": code,
+            "type": ctype,
+            "value": value,
+            "min_amount": min_amount,
+            "grade": grade,
+            "usage_limit": limit,
+            "used_count": self._used_count(code),
+        }
+
+    def _active_uses(self, code: str):
+        for rid, p in self._payments.items():
+            if p["coupon_code"] == code and self._by_id[rid]["status"] != "CANCELLED":
+                yield rid, self._by_id[rid]
+
+    def _used_count(self, code: str) -> int:
+        return sum(1 for _ in self._active_uses(code))
+
+    def _price_quote(
+        self, concert_id: int, seat_id: str, user_id: str, code: str | None
+    ) -> dict:
+        """락을 쥔 상태에서 호출. 쿠폰 검사 1–4를 하고 견적 객체를 만든다."""
+        grade = self._grade[(concert_id, seat_id)]
+        price = self._prices[concert_id][grade]
+        discount = 0
+        if code is not None:
+            if code not in SEED_COUPONS:
+                raise HTTPException(404, "coupon not found")
+            ctype, value, min_amount, c_grade, limit = SEED_COUPONS[code]
+            if (c_grade is not None and c_grade != grade) or price < min_amount:
+                raise HTTPException(409, "coupon not applicable")
+            uses = list(self._active_uses(code))
+            if any(r["user_id"] == user_id for _, r in uses):
+                raise HTTPException(409, "coupon already used")
+            if limit is not None and len(uses) >= limit:
+                raise HTTPException(409, "coupon exhausted")
+            discount = price * value // 100 if ctype == "PERCENT" else min(value, price)
+        return {
+            "concert_id": concert_id,
+            "seat_id": seat_id,
+            "grade": grade,
+            "price": price,
+            "coupon_code": code,
+            "discount": discount,
+            "amount": price - discount,
+        }
+
+    def get_coupon(self, code: str) -> dict:
+        with self._lock:
+            if code not in SEED_COUPONS:
+                raise HTTPException(404, "coupon not found")
+            return self._coupon_object(code)
+
+    def quote(self, concert_id: int, seat_id: str, user_id: str, code: str | None) -> dict:
+        with self._lock:
+            self._find(concert_id, seat_id)
+            return self._price_quote(concert_id, seat_id, user_id, code)
+
+    def get_payment(self, reservation_id: str) -> dict:
+        with self._lock:
+            p = self._payments.get(reservation_id)
+            if p is None:
+                raise HTTPException(404, "reservation not found")
+            return dict(p)
+
+    def pay(
+        self,
+        concert_id: int,
+        seat_id: str,
+        user_id: str,
+        card_token: str,
+        coupon_code: str | None = None,
+        expected_amount: int | None = None,
+    ) -> dict:
         with self._lock:
             seat = self._find(concert_id, seat_id)
             if seat["status"] != "HELD" or seat["held_by"] != user_id:
                 raise HTTPException(409, "seat not held by user")
-            seat["status"] = "AVAILABLE" if card_token == DECLINED_TOKEN else "RESERVED"
+            q = self._price_quote(concert_id, seat_id, user_id, coupon_code)
+            if expected_amount is not None and expected_amount != q["amount"]:
+                raise HTTPException(409, "amount mismatch")
             seat["held_by"] = None
             self._expires_at.pop((concert_id, seat_id), None)
             if card_token == DECLINED_TOKEN:
+                seat["status"] = "AVAILABLE"
                 raise HTTPException(402, "payment declined")
+            seat["status"] = "RESERVED"
             rid = f"res-{self._next_rid}"
             self._next_rid += 1
-            grade = self._grade[(concert_id, seat_id)]
-            amount = self._prices[concert_id][grade]
             reservation = {
                 "reservation_id": rid,
                 "concert_id": concert_id,
                 "seat_id": seat_id,
                 "user_id": user_id,
                 "status": "CONFIRMED",
-                "amount": amount,
+                "amount": q["amount"],
                 "payment_status": "PAID",
             }
             self._by_id[rid] = reservation
+            self._payments[rid] = {**q, "reservation_id": rid}
             self._orders.setdefault(user_id, []).append(
-                {"reservation": reservation, "grade": grade}
+                {"reservation": reservation, "grade": q["grade"]}
             )
             self._reservations.setdefault(user_id, []).append(
                 {"concert_id": concert_id, "seat_id": seat_id, "_rid": rid}
@@ -393,7 +489,26 @@ def create_app(
 
     @app.post("/concerts/{concert_id}/seats/{seat_id}/payments", status_code=201)
     def pay_seat(concert_id: int, seat_id: str, body: PaymentRequest):
-        return store.pay(concert_id, seat_id, body.user_id, body.card_token)
+        return store.pay(
+            concert_id,
+            seat_id,
+            body.user_id,
+            body.card_token,
+            body.coupon_code,
+            body.expected_amount,
+        )
+
+    @app.post("/concerts/{concert_id}/seats/{seat_id}/quote")
+    def quote_seat(concert_id: int, seat_id: str, body: QuoteRequest):
+        return store.quote(concert_id, seat_id, body.user_id, body.coupon_code)
+
+    @app.get("/coupons/{code}")
+    def get_coupon(code: str):
+        return store.get_coupon(code)
+
+    @app.get("/reservations/{reservation_id}/payment")
+    def get_payment(reservation_id: str):
+        return store.get_payment(reservation_id)
 
     @app.get("/reservations/{reservation_id}")
     def get_reservation(reservation_id: str):
