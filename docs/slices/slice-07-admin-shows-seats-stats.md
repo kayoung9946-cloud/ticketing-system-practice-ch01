@@ -136,6 +136,36 @@
 - GREEN: server가 `backend/`만 바꿔 전부 통과, `python3 scripts/verify_tests.py check` OK.
 - review 지적 사항 해결 후 결과를 이 문서에 기록하고 통합.
 
+## 계약 보충 (RED 단계에서 확정한 해석)
+test가 문서에 명시되지 않은 부분을 아래처럼 해석했고 lead가 계약과 일치한다고 승인했다. 테스트가 이를 단언한다.
+1. 실패한 생성 요청(401·404·422)은 `show_id`·`concert_id`를 소비하지 않는다(다음 성공 생성이 2/3).
+2. 422 사유: 공연 `title` 누락·`""`·숫자·`null`·배열·`true`. 회차 `starts_at` 누락·숫자·`null`·잘못된 문자열·오프셋 없음·날짜만, `grades`·`seats` 누락·빈 배열, 등급명 빈 문자열·비문자열·중복, `price` 0·음수·`true`·`"100"`·`1.5`·누락, `seat_id` 빈 문자열·비문자열·중복, 좌석 `grade` 미등록·누락.
+3. `starts_at` 정렬은 같은 오프셋 문자열끼리만 단언한다(오프셋이 다른 문자열의 정렬은 단언하지 않음). 동률은 `concert_id` 오름차순.
+4. 좌석이 없는 등급도 허용한다: `seat_count` 0, `available_count` 0.
+5. 열기(`open: true`)는 HELD 좌석에도 200이고 좌석 상태는 그대로다.
+6. 취소로 `AVAILABLE`이 된 좌석도 닫을 수 있다.
+7. 견적(quote)은 닫힌 좌석에도 된다(좌석 상태 무관 규칙 유지).
+8. 판매를 닫으면 release로 풀린 좌석의 재선점도 403 `sales closed`. 결제 거절(402)의 선점 해제는 판매가 닫혀도 동작한다.
+9. 닫힌 좌석이 있는 회차의 불변식: `available + held + reserved + (seat_count − open_count) = seat_count`(닫힌 좌석은 `AVAILABLE`뿐).
+10. `by_grade.net_sales`·`discount_total`은 `CONFIRMED` 결제만, `gross_sales`·`refunded_amount`는 모든 성공 결제 기준(계약 그대로).
+
+## 결과 (2026-12-07 완료)
+
+| 단계 | 커밋 | 내용 |
+|---|---|---|
+| 설계 | `da25f0c` | 이 문서(API 계약) |
+| RED | `6b24415` | test `tests/test_slice07_admin_shows_seats_stats.py` 207개. 204개가 `/admin` 엔드포인트 404, `create_app(admin_token=...)` `TypeError`, 새 회차 공개 API 404로 실패 → 미구현 확인. 통과 3개는 의도된 가드(공개 API·슬라이스 5 가격 PUT은 토큰 불필요, 열린 좌석 hold 충돌 메시지 유지, 판매 중 게이트 403 메시지 유지). 슬라이스 1–6은 485 passed 유지. 해시 기록 |
+| GREEN | `babd2f4` | server `backend/app/main.py`: `create_app(admin_token="admin-token")`, `/admin` 경로에서 라우팅·본문 검증 전에 401을 내는 HTTP 미들웨어, 하드코딩된 공연을 공연 저장소로 일반화(`_shows`·`_concert_show`, 주문·회차 상세가 소속 공연 값), 공연·회차 생성(새 회차 `CLOSED`), 판매 상태·좌석 오픈(`_closed_seats`)을 hold에 반영(403 `sales closed`, 409 `seat not open`), 관리자 좌석 목록, 결제 스냅샷 기반 회차·공연 통계. `get_show`를 락 안으로(슬라이스 5 메모 해소) |
+| 리뷰 반영·최종 검증 | (이 커밋) | 아래 |
+
+- review(dev-review): must-fix 0, nit 1.
+  - nit: `show_stats`가 회차마다 `_concert_stats`를 두 번 계산(회차당 O(좌석+결제) 스캔 중복). **처리: server가 첫 계산 결과를 재사용하도록 수정(이 커밋에 포함, `backend/app/main.py` `show_stats`). 응답 모양·값 불변, 692 passed.**
+  - 그 외 확인: 7개 관리자 엔드포인트의 인증이 라우팅·본문 검증보다 먼저인지. 무인증 경로 변형(`/%61dmin/shows`, `/admin%2Fshows`, `/admin%2fshows`, `//admin/shows`, `/admin//shows`, `/ADMIN/shows`, `/admin/shows/`)을 직접 시도해 모두 401 또는 404이고 생성이 일어나지 않음(다음 `show_id`는 여전히 2). hold 검사 순서, 판매 닫힘이 새 선점만 막음, 좌석 오픈 검사·집계, 락 안의 생성, 통계 계산, barrier 기반 동시성 테스트. 관리자 본문 422의 `detail`이 `"invalid request"`인 것은 계약이 본문을 정하지 않아 수용.
+- lead 최종 검증: `.venv/bin/python -m pytest -q tests` → 692 passed (슬라이스 1–6 485 + 슬라이스 7 207), `python3 scripts/verify_tests.py check` → OK (보호 파일 8개 일치).
+- 알려진 한계(이번 범위에서 수용): 관리자는 고정 토큰 하나(계정·역할 없음). 슬라이스 5의 가격 변경은 하위 호환 때문에 여전히 토큰 없이 열려 있다. 공연·회차 수정·삭제 없음. 통계는 요청마다 전체 결제를 훑는다(O(결제 수)).
+- 알려진 경고: starlette TestClient의 httpx 관련 폐기 경고 1건(기능 무관).
+- 다음 슬라이스 후보: 가격 변경을 관리자 API로 이전(공개 경로 폐지 여부 결정 필요), PostgreSQL 저장소 전환, Redis 기반 대기열·선점 TTL, 실제 결제 연동(결제 대기 상태·멱등 키).
+
 ## 커밋 단위 (필수, 4개)
 1. 설계: 이 문서 — `docs: add slice 7 admin show/concert management, seat open control and sales stats API contract`
 2. RED: 테스트 파일 + `scripts/test-hashes.json` — `test: ... (RED)`

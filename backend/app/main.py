@@ -671,8 +671,10 @@ class SeatStore:
             if show_id not in self._shows:
                 raise HTTPException(404, "show not found")
             concerts = []
+            cancelled = 0
             for cid, at in self._show_concerts(show_id):
                 st = self._concert_stats(cid)
+                cancelled += st["cancelled_count"]
                 concerts.append(
                     {
                         "concert_id": cid,
@@ -685,9 +687,7 @@ class SeatStore:
                 "show_id": show_id,
                 "title": self._shows[show_id],
                 "paid_count": sum(c["paid_count"] for c in concerts),
-                "cancelled_count": sum(
-                    self._concert_stats(c["concert_id"])["cancelled_count"] for c in concerts
-                ),
+                "cancelled_count": cancelled,
                 "net_sales": sum(c["net_sales"] for c in concerts),
                 "concerts": concerts,
             }
