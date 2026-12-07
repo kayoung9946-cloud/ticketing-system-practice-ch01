@@ -106,6 +106,32 @@
 - GREEN: server가 `backend/`만 바꿔 전부 통과, `python3 scripts/verify_tests.py check` OK.
 - review 지적 사항 해결 후 결과를 이 문서에 기록하고 통합.
 
+## 계약 보충 (RED 단계에서 확정한 해석)
+test가 문서에 명시되지 않은 부분을 아래처럼 해석했고 lead가 계약과 일치한다고 승인했다. 테스트가 이를 단언한다.
+1. `status` 쿼리는 대소문자를 구분한다: `confirmed`, `PAID`, `REFUNDED`, `CONFIRMED,CANCELLED`는 422.
+2. 필터 결과가 비면 200 + 빈 목록.
+3. 가격 변경 422 대상: 0·음수·`true`/`false`·`"100"`·`1.5`·`null`·배열·객체·누락·본문 없음. 404(두 사유)일 때는 어떤 가격도 바뀌지 않는다.
+4. 같은 값으로 가격을 바꿔도 200이고, 응답 등급 객체의 `available_count`는 그 시점 값이다.
+5. 취소 후 같은 좌석을 다시 결제하면 새 주문이 맨 위에 추가되고 옛 주문(`CANCELLED`)은 그대로 남는다(가격이 바뀌었으면 새 가격).
+6. 회차별 대기열·게이트는 독립이다(회차 2 결제가 회차 1 대기열에 영향 없음).
+7. 회차 2에서 `A1`, 회차 1에서 `V1`을 hold하면 404 `seat not found`.
+8. 만료된 선점으로 결제 시도(409)하면 주문이 생기지 않는다.
+
+## 결과 (2026-12-07 완료)
+
+| 단계 | 커밋 | 내용 |
+|---|---|---|
+| 설계 | `c857241` | 이 문서(API 계약) |
+| RED | `e6815b4` | test `tests/test_slice05_grades_pricing_orders.py` 94개. 92개가 새 엔드포인트 404/405, 회차 2 `concert not found`로 실패 → 미구현 확인. 통과 2개는 의도된 회차 1 하위 호환 가드(`test_concert_1_seat_list_unchanged`, `test_payment_amount_concert_1_still_50000`). 슬라이스 1–4는 259 passed 유지. 해시 기록 |
+| GREEN | `54016ee` | server `backend/app/main.py`: 시드를 `SEED_CONCERTS`(회차별 시작 시각·등급 가격·좌석 등급)로 일반화, 결제 금액 = 승인 순간의 (회차, 등급) 가격, 주문 기록 `_orders`(예약 객체 참조 + 결제 시점 등급), 공연·회차 상세·좌석 가격·가격 변경·주문 내역(최신 먼저, `status` 필터) 엔드포인트. 전부 기존 store 락 하나 |
+| 리뷰·최종 검증 | (이 커밋) | 아래 |
+
+- review(dev-review): 지적 없음(must-fix·nit 0). 결제 시 금액·등급 스냅샷, 가격 변경·결제·`available_count`가 같은 락 안인지, 하위 호환 형태, 주문 정렬·필터·제외 규칙, 동시성 테스트의 barrier 경합을 확인함. `get_show`가 락 없이 읽는 것은 회차 목록이 시드 이후 바뀌지 않아 현재 문제없음으로 판단 — **회차를 만드는 API가 생기면(슬라이스 7) 락 안으로 옮겨야 한다.** 리뷰로 바뀐 파일 없음.
+- lead 최종 검증: `.venv/bin/python -m pytest -q tests` → 353 passed (슬라이스 1–4 259 + 슬라이스 5 94), `python3 scripts/verify_tests.py check` → OK (보호 파일 6개 일치).
+- 알려진 한계(이번 범위에서 수용): 가격 변경에 권한 검사가 없다. 공연은 하나(`show_id` 1)로 고정이다. 할인은 없다.
+- 알려진 경고: starlette TestClient의 httpx 관련 폐기 경고 1건(기능 무관).
+- 다음: 슬라이스 6(할인 쿠폰·프로모션 코드, 결제 금액 검증), 슬라이스 7(관리자 공연·회차 생성, 좌석 오픈 제어, 매출·예매 통계).
+
 ## 커밋 단위 (필수, 4개)
 1. 설계: 이 문서 — `docs: add slice 5 seat grades, pricing policy and order history API contract`
 2. RED: 테스트 파일 + `scripts/test-hashes.json` — `test: ... (RED)`
