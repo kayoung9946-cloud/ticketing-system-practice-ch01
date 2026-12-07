@@ -100,6 +100,35 @@
 - GREEN: server가 `backend/`만 바꿔 전부 통과, `python3 scripts/verify_tests.py check` OK.
 - review 지적 사항 해결 후 결과를 이 문서에 기록하고 통합.
 
+## 계약 보충 (RED 단계에서 확정한 해석)
+test가 문서에 명시되지 않은 부분을 아래처럼 해석했고 lead가 계약과 일치한다고 승인했다. 테스트가 이를 단언한다.
+1. 할인 후 `amount`가 0이어도 결제는 성공(201)하고, `expected_amount: 0`도 허용한다(FIXED 할인이 가격 이상이면 0).
+2. 순서: 좌석 409(선점 아님) → 쿠폰 오류 → `amount mismatch` → 402. 거절 토큰이어도 금액이 다르면 409이고 선점은 유지된다.
+3. 쿠폰 오류·금액 불일치 뒤에는 같은 선점으로 쿠폰 없이 또는 올바른 금액으로 다시 결제할 수 있다.
+4. `coupon_code` 422: `""`, 숫자, `true`, 배열, 객체. `expected_amount` 422: `true`/`false`, `"100"`, `1.5`, 음수, 배열, 객체. `null`은 생략과 같다.
+5. 견적은 만료된 선점·다른 사용자 선점·RESERVED(`A5` 포함) 좌석에도 되고, 쿠폰 검사 1–4(already used·exhausted 포함)를 결제와 똑같이 한다.
+6. 결제 내역(`/payment`)은 결제로 만든 예약에만 있다. confirm 예약 ID·거절된 결제는 404 `reservation not found`. 취소 후에도 내용이 바뀌지 않는다.
+7. 취소 실패(403·409)는 쿠폰 사용을 되돌리지 않는다.
+8. 결제 거절(402) 뒤 같은 사용자는 같은 쿠폰으로 다시 결제할 수 있다(`LIMITED3` 사용 수도 소비되지 않음).
+9. (리뷰 후 보충) "견적은 아무것도 바꾸지 않는다"는 **API로 관찰되는 상태**를 뜻한다. 만료된 선점을 견적 중에 `AVAILABLE`로 지연 반영하는 것은 슬라이스 2 만료 규칙("조회 시 계산하든 지연 처리하든 구현 자유")에 따른 것으로, 모든 API가 만료된 선점을 이미 `AVAILABLE`로 보이므로 관찰 가능한 변화가 없다.
+
+## 결과 (2026-12-07 완료)
+
+| 단계 | 커밋 | 내용 |
+|---|---|---|
+| 설계 | `b89cec0` | 이 문서(API 계약) |
+| RED | `2683799` | test `tests/test_slice06_coupons_amount_validation.py` 132개. 124개가 새 엔드포인트(쿠폰·견적·결제 내역) 404, 쿠폰·`expected_amount` 무시로 인한 금액·상태 불일치로 실패 → 미구현 확인. 통과 8개는 의도된 하위 호환·검사 순서 가드(쿠폰 없는 결제, `null` = 생략, 선점 409·404가 쿠폰보다 먼저, 금액 일치, 선점 없을 때 금액 미검사, 기존 422, 슬라이스 5 금액 유지). 슬라이스 1–5는 353 passed 유지. 해시 기록 |
+| GREEN | `c969dd6` | server `backend/app/main.py`: `SEED_COUPONS`, 견적·결제가 함께 쓰는 `_price_quote`(쿠폰 검사 1–4·할인 계산), 결제에 `coupon_code`·`expected_amount`(불일치 409를 청구 전에), 결제 내역 스냅샷 `_payments`, 사용 수는 취소되지 않은 결제에서 유도(취소 시 자동 복원). 쿠폰 조회·견적·결제 내역 엔드포인트. 전부 기존 store 락 하나 |
+| 리뷰·최종 검증 | (이 커밋) | 아래 |
+
+- review(dev-review): must-fix 0, nit 1.
+  - nit: 만료된 선점 좌석의 견적이 `_find()` → `_expire()`로 저장된 상태를 HELD → AVAILABLE로 바꾼다(`backend/app/main.py` `quote`). **처리: 코드 변경 없이 계약 보충 9로 해석을 명시.** 슬라이스 2가 지연 만료를 구현 자유로 정했고 `GET .../seats` 등 다른 조회도 같은 방식이며, 관찰 가능한 상태는 견적 전후로 같다. 테스트 추가는 하지 않는다(관찰 불가능한 내부 상태라 단언할 대상이 없음).
+  - 그 외 확인: 쿠폰·금액 검사 순서, 가격·결제·취소·사용 수가 같은 락, 금액·환불 스냅샷, 상태에서 유도되는 쿠폰 복원, 견적 계산 재사용, 하위 호환 출력, barrier 기반 동시성 테스트. `_active_uses`의 선형 탐색은 메모리 구현 범위에서 수용, 저장소·성능 슬라이스에서 다룸.
+- lead 최종 검증: `.venv/bin/python -m pytest -q tests` → 485 passed (슬라이스 1–5 353 + 슬라이스 6 132), `python3 scripts/verify_tests.py check` → OK (보호 파일 7개 일치).
+- 알려진 한계(이번 범위에서 수용): 쿠폰은 시드 고정(생성·수정·유효 기간 없음), 쿠폰은 결제당 1개, 쿠폰 사용 수 계산이 결제 수에 비례(O(n)).
+- 알려진 경고: starlette TestClient의 httpx 관련 폐기 경고 1건(기능 무관).
+- 다음: 슬라이스 7(관리자 공연·회차 생성, 좌석 오픈 제어, 매출·예매 통계).
+
 ## 커밋 단위 (필수, 4개)
 1. 설계: 이 문서 — `docs: add slice 6 coupon, promo code and payment amount validation API contract`
 2. RED: 테스트 파일 + `scripts/test-hashes.json` — `test: ... (RED)`
