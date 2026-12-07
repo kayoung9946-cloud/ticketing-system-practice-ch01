@@ -1,9 +1,20 @@
 import threading
 import time
-from typing import Callable, Literal
+from datetime import datetime
+from typing import Any, Callable, Literal
 
-from fastapi import FastAPI, HTTPException, Query
-from pydantic import BaseModel, Field, StrictInt, StrictStr
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 
 class HoldRequest(BaseModel):
@@ -33,6 +44,60 @@ SEED_COUPONS = {
 
 class PriceRequest(BaseModel):
     price: StrictInt = Field(ge=1)
+
+
+class ShowIn(BaseModel):
+    title: StrictStr = Field(min_length=1)
+
+
+class GradeIn(BaseModel):
+    grade: StrictStr = Field(min_length=1)
+    price: StrictInt = Field(ge=1)
+
+
+class SeatIn(BaseModel):
+    seat_id: StrictStr = Field(min_length=1)
+    grade: StrictStr
+
+
+class ConcertIn(BaseModel):
+    starts_at: StrictStr
+    grades: list[GradeIn] = Field(min_length=1)
+    seats: list[SeatIn] = Field(min_length=1)
+
+    @field_validator("starts_at")
+    @classmethod
+    def _check_starts_at(cls, v: str) -> str:
+        if datetime.fromisoformat(v).tzinfo is None:
+            raise ValueError("timezone offset required")
+        return v
+
+    @model_validator(mode="after")
+    def _check_refs(self):
+        names = [g.grade for g in self.grades]
+        if len(set(names)) != len(names):
+            raise ValueError("duplicate grade")
+        ids = [x.seat_id for x in self.seats]
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate seat_id")
+        if any(x.grade not in names for x in self.seats):
+            raise ValueError("unknown seat grade")
+        return self
+
+
+class SalesRequest(BaseModel):
+    status: Literal["OPEN", "CLOSED"]
+
+
+class OpenRequest(BaseModel):
+    open: StrictBool
+
+
+def _validate(model, payload):
+    try:
+        return model.model_validate(payload)
+    except (ValidationError, ValueError):
+        raise HTTPException(422, "invalid request")
 
 
 SHOW_ID = 1
@@ -98,15 +163,27 @@ class SeatStore:
         self._orders: dict[str, list[dict]] = {}
         # reservation_id -> 결제 내역(결제 시점 값, 불변)
         self._payments: dict[str, dict] = {}
+        # show_id -> 제목, concert_id -> show_id
+        self._shows: dict[int, str] = {SHOW_ID: SHOW_TITLE}
+        self._concert_show: dict[int, int] = {}
+        self._sales: dict[int, str] = {}
+        self._closed_seats: set[tuple[int, str]] = set()
+        self._next_show = SHOW_ID + 1
+        self._next_concert = max(SEED_CONCERTS) + 1
         for cid, (starts_at, grades, seats) in SEED_CONCERTS.items():
-            self._starts_at[cid] = starts_at
-            self._prices[cid] = dict(grades)
-            self._concerts[cid] = {
-                sid: {"seat_id": sid, "status": status, "held_by": None}
-                for sid, _, status in seats
-            }
-            for sid, grade, _ in seats:
-                self._grade[(cid, sid)] = grade
+            self._add_concert(cid, SHOW_ID, starts_at, grades, seats, "OPEN")
+
+    def _add_concert(self, cid, show_id, starts_at, grades, seats, sales) -> None:
+        self._starts_at[cid] = starts_at
+        self._prices[cid] = dict(grades)
+        self._concert_show[cid] = show_id
+        self._sales[cid] = sales
+        self._concerts[cid] = {
+            sid: {"seat_id": sid, "status": status, "held_by": None}
+            for sid, _, status in seats
+        }
+        for sid, grade, _ in seats:
+            self._grade[(cid, sid)] = grade
 
     def _expire(self, concert_id: int, seat: dict) -> None:
         """락을 쥔 상태에서 호출. 만료된 선점을 AVAILABLE로 되돌린다(지연 처리)."""
@@ -194,11 +271,15 @@ class SeatStore:
     def hold(self, concert_id: int, seat_id: str, user_id: str) -> dict:
         with self._lock:
             seat = self._find(concert_id, seat_id)
+            if self._sales[concert_id] == "CLOSED":
+                raise HTTPException(403, "sales closed")
             if (
                 self._admit_limit is not None
                 and self._entry_status(concert_id, user_id) != "ADMITTED"
             ):
                 raise HTTPException(403, "user not admitted")
+            if (concert_id, seat_id) in self._closed_seats:
+                raise HTTPException(409, "seat not open")
             if seat["status"] != "AVAILABLE":
                 raise HTTPException(409, "seat not available")
             seat["status"] = "HELD"
@@ -351,7 +432,9 @@ class SeatStore:
                 continue
             self._expire(concert_id, seat)
             count += 1
-            available += seat["status"] == "AVAILABLE"
+            available += (
+                seat["status"] == "AVAILABLE" and (concert_id, sid) not in self._closed_seats
+            )
         return {
             "grade": grade,
             "price": self._prices[concert_id][grade],
@@ -359,15 +442,29 @@ class SeatStore:
             "available_count": available,
         }
 
+    def _show_concerts(self, show_id: int) -> list[tuple[int, str]]:
+        return sorted(
+            (
+                (cid, self._starts_at[cid])
+                for cid, sid in self._concert_show.items()
+                if sid == show_id
+            ),
+            key=lambda c: (c[1], c[0]),
+        )
+
     def get_show(self, show_id: int) -> dict:
-        if show_id != SHOW_ID:
+        with self._lock:
+            return self._show_object(show_id)
+
+    def _show_object(self, show_id: int) -> dict:
+        if show_id not in self._shows:
             raise HTTPException(404, "show not found")
-        concerts = sorted(self._starts_at.items(), key=lambda kv: kv[1])
         return {
-            "show_id": SHOW_ID,
-            "title": SHOW_TITLE,
+            "show_id": show_id,
+            "title": self._shows[show_id],
             "concerts": [
-                {"concert_id": cid, "starts_at": at} for cid, at in concerts
+                {"concert_id": cid, "starts_at": at}
+                for cid, at in self._show_concerts(show_id)
             ],
         }
 
@@ -376,8 +473,8 @@ class SeatStore:
             self._check_concert(concert_id)
             return {
                 "concert_id": concert_id,
-                "show_id": SHOW_ID,
-                "title": SHOW_TITLE,
+                "show_id": self._concert_show[concert_id],
+                "title": self._shows[self._concert_show[concert_id]],
                 "starts_at": self._starts_at[concert_id],
                 "grades": [
                     self._grade_object(concert_id, g) for g in self._prices[concert_id]
@@ -418,8 +515,8 @@ class SeatStore:
                 result.append(
                     {
                         "reservation_id": r["reservation_id"],
-                        "show_id": SHOW_ID,
-                        "title": SHOW_TITLE,
+                        "show_id": self._concert_show[cid],
+                        "title": self._shows[self._concert_show[cid]],
                         "concert_id": cid,
                         "starts_at": self._starts_at[cid],
                         "seat_id": r["seat_id"],
@@ -430,6 +527,170 @@ class SeatStore:
                     }
                 )
             return result
+
+    # ---- 관리자 ----
+    def create_show(self, payload: Any) -> dict:
+        with self._lock:
+            body = _validate(ShowIn, payload)
+            show_id = self._next_show
+            self._next_show += 1
+            self._shows[show_id] = body.title
+            return self._show_object(show_id)
+
+    def create_concert(self, show_id: int, payload: Any) -> dict:
+        with self._lock:
+            if show_id not in self._shows:
+                raise HTTPException(404, "show not found")
+            body = _validate(ConcertIn, payload)
+            cid = self._next_concert
+            self._next_concert += 1
+            self._add_concert(
+                cid,
+                show_id,
+                body.starts_at,
+                [(g.grade, g.price) for g in body.grades],
+                [(x.seat_id, x.grade, "AVAILABLE") for x in body.seats],
+                "CLOSED",
+            )
+            return self.get_concert_locked(cid)
+
+    def get_concert_locked(self, cid: int) -> dict:
+        return {
+            "concert_id": cid,
+            "show_id": self._concert_show[cid],
+            "title": self._shows[self._concert_show[cid]],
+            "starts_at": self._starts_at[cid],
+            "grades": [self._grade_object(cid, g) for g in self._prices[cid]],
+        }
+
+    def set_sales(self, concert_id: int, status: str) -> dict:
+        with self._lock:
+            self._check_concert(concert_id)
+            self._sales[concert_id] = status
+            return {"concert_id": concert_id, "sales_status": status}
+
+    def _admin_seat(self, concert_id: int, seat: dict) -> dict:
+        self._expire(concert_id, seat)
+        sid = seat["seat_id"]
+        grade = self._grade[(concert_id, sid)]
+        return {
+            "seat_id": sid,
+            "grade": grade,
+            "price": self._prices[concert_id][grade],
+            "status": seat["status"],
+            "held_by": seat["held_by"],
+            "open": (concert_id, sid) not in self._closed_seats,
+        }
+
+    def admin_seats(self, concert_id: int) -> dict:
+        with self._lock:
+            self._check_concert(concert_id)
+            return {
+                "concert_id": concert_id,
+                "sales_status": self._sales[concert_id],
+                "seats": [
+                    self._admin_seat(concert_id, seat)
+                    for seat in self._concerts[concert_id].values()
+                ],
+            }
+
+    def set_seat_open(self, concert_id: int, seat_id: str, payload: Any) -> dict:
+        with self._lock:
+            seat = self._find(concert_id, seat_id)
+            body = _validate(OpenRequest, payload)
+            key = (concert_id, seat_id)
+            if body.open:
+                self._closed_seats.discard(key)
+            else:
+                if seat["status"] != "AVAILABLE":
+                    raise HTTPException(409, "seat not available")
+                self._closed_seats.add(key)
+            return self._admin_seat(concert_id, seat)
+
+    def _concert_stats(self, cid: int) -> dict:
+        seats = self._concerts[cid]
+        for seat in seats.values():
+            self._expire(cid, seat)
+        grades = list(self._prices[cid])
+        by_grade = {
+            g: {"grade": g, "seat_count": 0, "reserved_count": 0, "paid_count": 0, "net_sales": 0}
+            for g in grades
+        }
+        open_count = available = held = reserved = 0
+        for sid, seat in seats.items():
+            g = by_grade[self._grade[(cid, sid)]]
+            g["seat_count"] += 1
+            is_open = (cid, sid) not in self._closed_seats
+            open_count += is_open
+            if seat["status"] == "AVAILABLE":
+                available += is_open
+            elif seat["status"] == "HELD":
+                held += 1
+            else:
+                reserved += 1
+                g["reserved_count"] += 1
+        paid = cancelled = gross = refunded = discount_total = 0
+        for rid, pay in self._payments.items():
+            r = self._by_id[rid]
+            if r["concert_id"] != cid:
+                continue
+            gross += r["amount"]
+            if r["status"] == "CANCELLED":
+                cancelled += 1
+                refunded += r["amount"]
+            else:
+                paid += 1
+                discount_total += pay["discount"]
+                g = by_grade[pay["grade"]]
+                g["paid_count"] += 1
+                g["net_sales"] += r["amount"]
+        return {
+            "concert_id": cid,
+            "sales_status": self._sales[cid],
+            "seat_count": len(seats),
+            "open_count": open_count,
+            "available_count": available,
+            "held_count": held,
+            "reserved_count": reserved,
+            "paid_count": paid,
+            "cancelled_count": cancelled,
+            "gross_sales": gross,
+            "refunded_amount": refunded,
+            "net_sales": gross - refunded,
+            "discount_total": discount_total,
+            "by_grade": list(by_grade.values()),
+        }
+
+    def concert_stats(self, concert_id: int) -> dict:
+        with self._lock:
+            self._check_concert(concert_id)
+            return self._concert_stats(concert_id)
+
+    def show_stats(self, show_id: int) -> dict:
+        with self._lock:
+            if show_id not in self._shows:
+                raise HTTPException(404, "show not found")
+            concerts = []
+            for cid, at in self._show_concerts(show_id):
+                st = self._concert_stats(cid)
+                concerts.append(
+                    {
+                        "concert_id": cid,
+                        "starts_at": at,
+                        "paid_count": st["paid_count"],
+                        "net_sales": st["net_sales"],
+                    }
+                )
+            return {
+                "show_id": show_id,
+                "title": self._shows[show_id],
+                "paid_count": sum(c["paid_count"] for c in concerts),
+                "cancelled_count": sum(
+                    self._concert_stats(c["concert_id"])["cancelled_count"] for c in concerts
+                ),
+                "net_sales": sum(c["net_sales"] for c in concerts),
+                "concerts": concerts,
+            }
 
     def get_reservation(self, reservation_id: str) -> dict:
         with self._lock:
@@ -464,8 +725,17 @@ def create_app(
     clock: Callable[[], float] | None = None,
     hold_ttl_seconds: float = 300,
     admit_limit: int | None = None,
+    admin_token: str = "admin-token",
 ) -> FastAPI:
     app = FastAPI()
+
+    @app.middleware("http")
+    async def admin_auth(request: Request, call_next):
+        path = request.url.path
+        if path == "/admin" or path.startswith("/admin/"):
+            if request.headers.get("X-Admin-Token") != admin_token:
+                return JSONResponse({"detail": "admin token required"}, status_code=401)
+        return await call_next(request)
     store = SeatStore(clock or time.monotonic, hold_ttl_seconds, admit_limit)
 
     @app.get("/concerts/{concert_id}/seats")
@@ -517,6 +787,34 @@ def create_app(
     @app.post("/reservations/{reservation_id}/cancel")
     def cancel_reservation(reservation_id: str, body: HoldRequest):
         return store.cancel(reservation_id, body.user_id)
+
+    @app.post("/admin/shows", status_code=201)
+    def admin_create_show(payload: Any = Body(default=None)):
+        return store.create_show(payload)
+
+    @app.post("/admin/shows/{show_id}/concerts", status_code=201)
+    def admin_create_concert(show_id: int, payload: Any = Body(default=None)):
+        return store.create_concert(show_id, payload)
+
+    @app.put("/admin/concerts/{concert_id}/sales")
+    def admin_set_sales(concert_id: int, body: SalesRequest):
+        return store.set_sales(concert_id, body.status)
+
+    @app.get("/admin/concerts/{concert_id}/seats")
+    def admin_seats(concert_id: int):
+        return store.admin_seats(concert_id)
+
+    @app.put("/admin/concerts/{concert_id}/seats/{seat_id}/open")
+    def admin_set_open(concert_id: int, seat_id: str, payload: Any = Body(default=None)):
+        return store.set_seat_open(concert_id, seat_id, payload)
+
+    @app.get("/admin/concerts/{concert_id}/stats")
+    def admin_concert_stats(concert_id: int):
+        return store.concert_stats(concert_id)
+
+    @app.get("/admin/shows/{show_id}/stats")
+    def admin_show_stats(show_id: int):
+        return store.show_stats(show_id)
 
     @app.get("/shows/{show_id}")
     def get_show(show_id: int):
