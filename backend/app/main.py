@@ -1,9 +1,9 @@
 import threading
 import time
-from typing import Callable
+from typing import Callable, Literal
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field, StrictStr
+from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field, StrictInt, StrictStr
 
 
 class HoldRequest(BaseModel):
@@ -15,7 +15,37 @@ class PaymentRequest(BaseModel):
     card_token: StrictStr = Field(min_length=1)
 
 
-SEAT_PRICE = 50000
+class PriceRequest(BaseModel):
+    price: StrictInt = Field(ge=1)
+
+
+SHOW_ID = 1
+SHOW_TITLE = "Winter Concert"
+# concert_id -> (starts_at, [(grade, price)], [(seat_id, grade, status)])
+SEED_CONCERTS = {
+    1: (
+        "2027-01-15T19:00:00+09:00",
+        [("R", 50000)],
+        [
+            ("A1", "R", "AVAILABLE"),
+            ("A2", "R", "AVAILABLE"),
+            ("A3", "R", "AVAILABLE"),
+            ("A4", "R", "AVAILABLE"),
+            ("A5", "R", "RESERVED"),
+        ],
+    ),
+    2: (
+        "2027-01-16T15:00:00+09:00",
+        [("VIP", 150000), ("R", 70000)],
+        [
+            ("V1", "VIP", "AVAILABLE"),
+            ("V2", "VIP", "AVAILABLE"),
+            ("R1", "R", "AVAILABLE"),
+            ("R2", "R", "AVAILABLE"),
+            ("R3", "R", "AVAILABLE"),
+        ],
+    ),
+}
 DECLINED_TOKEN = "tok_declined"
 
 
@@ -42,18 +72,23 @@ class SeatStore:
         self._ttl = hold_ttl_seconds
         # (concert_id, seat_id) -> 만료 시각. 좌석 객체에는 필드를 추가하지 않는다.
         self._expires_at: dict[tuple[int, str], float] = {}
-        self._concerts: dict[int, dict[str, dict]] = {
-            1: {
-                seat_id: {"seat_id": seat_id, "status": status, "held_by": None}
-                for seat_id, status in [
-                    ("A1", "AVAILABLE"),
-                    ("A2", "AVAILABLE"),
-                    ("A3", "AVAILABLE"),
-                    ("A4", "AVAILABLE"),
-                    ("A5", "RESERVED"),
-                ]
+        self._concerts: dict[int, dict[str, dict]] = {}
+        self._starts_at: dict[int, str] = {}
+        # concert_id -> {grade: price}(등급 순서 유지)
+        self._prices: dict[int, dict[str, int]] = {}
+        # (concert_id, seat_id) -> grade
+        self._grade: dict[tuple[int, str], str] = {}
+        # user_id -> 결제 승인 순서의 주문 기록(오래된 것 먼저)
+        self._orders: dict[str, list[dict]] = {}
+        for cid, (starts_at, grades, seats) in SEED_CONCERTS.items():
+            self._starts_at[cid] = starts_at
+            self._prices[cid] = dict(grades)
+            self._concerts[cid] = {
+                sid: {"seat_id": sid, "status": status, "held_by": None}
+                for sid, _, status in seats
             }
-        }
+            for sid, grade, _ in seats:
+                self._grade[(cid, sid)] = grade
 
     def _expire(self, concert_id: int, seat: dict) -> None:
         """락을 쥔 상태에서 호출. 만료된 선점을 AVAILABLE로 되돌린다(지연 처리)."""
@@ -188,16 +223,21 @@ class SeatStore:
                 raise HTTPException(402, "payment declined")
             rid = f"res-{self._next_rid}"
             self._next_rid += 1
+            grade = self._grade[(concert_id, seat_id)]
+            amount = self._prices[concert_id][grade]
             reservation = {
                 "reservation_id": rid,
                 "concert_id": concert_id,
                 "seat_id": seat_id,
                 "user_id": user_id,
                 "status": "CONFIRMED",
-                "amount": SEAT_PRICE,
+                "amount": amount,
                 "payment_status": "PAID",
             }
             self._by_id[rid] = reservation
+            self._orders.setdefault(user_id, []).append(
+                {"reservation": reservation, "grade": grade}
+            )
             self._reservations.setdefault(user_id, []).append(
                 {"concert_id": concert_id, "seat_id": seat_id, "_rid": rid}
             )
@@ -205,6 +245,95 @@ class SeatStore:
             if user_id in queue:
                 queue.remove(user_id)
             return dict(reservation)
+
+    def _grade_object(self, concert_id: int, grade: str) -> dict:
+        """락을 쥔 상태에서 호출."""
+        seats = self._concerts[concert_id]
+        count = available = 0
+        for sid, seat in seats.items():
+            if self._grade[(concert_id, sid)] != grade:
+                continue
+            self._expire(concert_id, seat)
+            count += 1
+            available += seat["status"] == "AVAILABLE"
+        return {
+            "grade": grade,
+            "price": self._prices[concert_id][grade],
+            "seat_count": count,
+            "available_count": available,
+        }
+
+    def get_show(self, show_id: int) -> dict:
+        if show_id != SHOW_ID:
+            raise HTTPException(404, "show not found")
+        concerts = sorted(self._starts_at.items(), key=lambda kv: kv[1])
+        return {
+            "show_id": SHOW_ID,
+            "title": SHOW_TITLE,
+            "concerts": [
+                {"concert_id": cid, "starts_at": at} for cid, at in concerts
+            ],
+        }
+
+    def get_concert(self, concert_id: int) -> dict:
+        with self._lock:
+            self._check_concert(concert_id)
+            return {
+                "concert_id": concert_id,
+                "show_id": SHOW_ID,
+                "title": SHOW_TITLE,
+                "starts_at": self._starts_at[concert_id],
+                "grades": [
+                    self._grade_object(concert_id, g) for g in self._prices[concert_id]
+                ],
+            }
+
+    def seat_prices(self, concert_id: int) -> dict:
+        with self._lock:
+            self._check_concert(concert_id)
+            seats = []
+            for sid in self._concerts[concert_id]:
+                grade = self._grade[(concert_id, sid)]
+                seats.append(
+                    {
+                        "seat_id": sid,
+                        "grade": grade,
+                        "price": self._prices[concert_id][grade],
+                    }
+                )
+            return {"concert_id": concert_id, "seats": seats}
+
+    def set_price(self, concert_id: int, grade: str, price: int) -> dict:
+        with self._lock:
+            self._check_concert(concert_id)
+            if grade not in self._prices[concert_id]:
+                raise HTTPException(404, "grade not found")
+            self._prices[concert_id][grade] = price
+            return self._grade_object(concert_id, grade)
+
+    def orders(self, user_id: str, status: str | None) -> list[dict]:
+        with self._lock:
+            result = []
+            for o in reversed(self._orders.get(user_id, [])):
+                r = o["reservation"]
+                if status is not None and r["status"] != status:
+                    continue
+                cid = r["concert_id"]
+                result.append(
+                    {
+                        "reservation_id": r["reservation_id"],
+                        "show_id": SHOW_ID,
+                        "title": SHOW_TITLE,
+                        "concert_id": cid,
+                        "starts_at": self._starts_at[cid],
+                        "seat_id": r["seat_id"],
+                        "grade": o["grade"],
+                        "amount": r["amount"],
+                        "status": r["status"],
+                        "payment_status": r["payment_status"],
+                    }
+                )
+            return result
 
     def get_reservation(self, reservation_id: str) -> dict:
         with self._lock:
@@ -273,6 +402,26 @@ def create_app(
     @app.post("/reservations/{reservation_id}/cancel")
     def cancel_reservation(reservation_id: str, body: HoldRequest):
         return store.cancel(reservation_id, body.user_id)
+
+    @app.get("/shows/{show_id}")
+    def get_show(show_id: int):
+        return store.get_show(show_id)
+
+    @app.get("/concerts/{concert_id}")
+    def get_concert(concert_id: int):
+        return store.get_concert(concert_id)
+
+    @app.get("/concerts/{concert_id}/seat-prices")
+    def seat_prices(concert_id: int):
+        return store.seat_prices(concert_id)
+
+    @app.put("/concerts/{concert_id}/grades/{grade}/price")
+    def set_price(concert_id: int, grade: str, body: PriceRequest):
+        return store.set_price(concert_id, grade, body.price)
+
+    @app.get("/users/{user_id}/orders")
+    def orders(user_id: str, status: Literal["CONFIRMED", "CANCELLED"] | None = Query(None)):
+        return {"user_id": user_id, "orders": store.orders(user_id, status)}
 
     @app.post("/concerts/{concert_id}/queue")
     def join_queue(concert_id: int, body: HoldRequest):
